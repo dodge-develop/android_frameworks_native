@@ -47,6 +47,7 @@
 #include <inttypes.h>
 #include <pwd.h>
 #include <sys/types.h>
+#include <limits>
 #include <optional>
 
 namespace android {
@@ -654,8 +655,11 @@ status_t BufferQueueConsumer::getReleasedBuffers(uint64_t *outSlotMask) {
         return NO_INIT;
     }
 
+    // The legacy mask cannot represent higher slots, even on queues that
+    // start with more than 64. Never fold them onto a lower cached slot.
+    constexpr int kMaskBits = std::numeric_limits<uint64_t>::digits;
     uint64_t mask = 0;
-    for (int s = 0; s < BufferQueueDefs::NUM_BUFFER_SLOTS; ++s) {
+    for (int s = 0; s < BufferQueueDefs::NUM_BUFFER_SLOTS && s < kMaskBits; ++s) {
         if (!mSlots[s].mAcquireCalled) {
             mask |= (1ULL << s);
         }
@@ -666,7 +670,7 @@ status_t BufferQueueConsumer::getReleasedBuffers(uint64_t *outSlotMask) {
     // retain their cached information
     BufferQueueCore::Fifo::iterator current(mCore->mQueue.begin());
     while (current != mCore->mQueue.end()) {
-        if (current->mAcquireCalled) {
+        if (current->mAcquireCalled && current->mSlot >= 0 && current->mSlot < kMaskBits) {
             mask &= ~(1ULL << current->mSlot);
         }
         ++current;

@@ -56,6 +56,13 @@ public:
 
     size_t getQueueSizeForTest() { return this->mQueue.size(); }
 
+    void configureExtendedSlots() {
+        std::lock_guard<std::mutex> lock(mMutex);
+        mAllowExtendedSlotCount = true;
+        ASSERT_EQ(OK, extendSlotCountLocked(128));
+        mSlots[0].mAcquireCalled = true;
+    }
+
     android::BufferItem getQueueFrontForTest() {
         return this->mQueue.empty() ? android::BufferItem() : this->mQueue.itemAt(0);
     }
@@ -131,6 +138,26 @@ protected:
         }
     }
 };
+
+TEST_F(BufferQueueConsumerVkTimingTest, HighSlotsDoNotAliasLegacyReleaseMask) {
+    mTestableCore->configureExtendedSlots();
+    auto queued = CreateBufferItem(65, 1, 0);
+    queued.mAcquireCalled = true;
+    mTestableCore->ConfigureQueueStateViaFriend({queued});
+
+    std::vector<bool> released;
+    ASSERT_EQ(OK, mConsumer->getReleasedBuffersExtended(&released));
+    ASSERT_EQ(128u, released.size());
+    EXPECT_FALSE(released[0]);
+    EXPECT_TRUE(released[1]);
+    EXPECT_TRUE(released[64]);
+    EXPECT_FALSE(released[65]);
+
+    uint64_t mask = 0;
+    ASSERT_EQ(OK, mConsumer->getReleasedBuffers(&mask));
+    EXPECT_EQ(0u, mask & 1ULL);
+    EXPECT_EQ(2u, mask & 2ULL);
+}
 
 TEST_F(BufferQueueConsumerVkTimingTest, FifoLatestReadyTestZeroExpectPresent) {
     // Verify that we dequeue and acquire only the first frame when expected present is 0
