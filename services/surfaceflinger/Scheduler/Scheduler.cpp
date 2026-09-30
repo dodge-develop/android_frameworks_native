@@ -1378,54 +1378,11 @@ void Scheduler::promotePacesetterDisplay(PromotionParams params,
 
     ALOGI("Display %s is the pacesetter", to_string(*pacesetterId).c_str());
 
-    std::shared_ptr<VsyncSchedule> newVsyncSchedulePtr;
-    if (pacesetterOpt) {
-        const Display& pacesetter = *pacesetterOpt;
-
-        if (params.toggleIdleTimer) {
-            pacesetter.selectorPtr->setIdleTimerCallbacks(
-                    {.platform = {.onReset =
-                                          [this, pacesetterId] {
-                                              idleTimerCallback(*pacesetterId, TimerState::Reset);
-                                          },
-                                  .onExpired =
-                                          [this, pacesetterId] {
-                                              idleTimerCallback(*pacesetterId, TimerState::Expired);
-                                          }},
-                     .kernel = {.onReset =
-                                        [this, pacesetterId] {
-                                            kernelIdleTimerCallback(*pacesetterId,
-                                                                    TimerState::Reset);
-                                        },
-                                .onExpired =
-                                        [this, pacesetterId] {
-                                            kernelIdleTimerCallback(*pacesetterId,
-                                                                    TimerState::Expired);
-                                        }},
-                     .vrr = {.onReset =
-                                      [this, pacesetterId] {
-                                          applyPolicy(&Policy::idleTimers, TimerState::Reset,
-                                                      *pacesetterId);
-                                          mSchedulerCallback.vrrDisplayIdle(*pacesetterId, false);
-                                      },
-                              .onExpired =
-                                      [this, pacesetterId] {
-                                          applyPolicy(&Policy::idleTimers, TimerState::Expired,
-                                                      *pacesetterId);
-                                          mSchedulerCallback.vrrDisplayIdle(*pacesetterId, true);
-                                      }}});
-
-            pacesetter.selectorPtr->startIdleTimer();
-        }
-
-        newVsyncSchedulePtr = pacesetter.schedulePtr;
-
-        constexpr bool kForce = true;
-        const auto pacesetterActiveModePtr = pacesetter.selectorPtr->getActiveMode().modePtr;
-        newVsyncSchedulePtr->onDisplayModeChanged(pacesetterActiveModePtr, kForce);
+    if (!pacesetterOpt.has_value()) {
+        return;
     }
-
     const Display& pacesetter = *pacesetterOpt;
+
     if (params.toggleIdleTimer) {
         pacesetter.selectorPtr->setIdleTimerCallbacks(
                 {.platform = {.onReset =
@@ -1445,13 +1402,17 @@ void Scheduler::promotePacesetterDisplay(PromotionParams params,
                                         kernelIdleTimerCallback(*pacesetterId, TimerState::Expired);
                                     }},
                  .vrr = {.onReset =
-                                 [this, pacesetterId] {
-                                     mSchedulerCallback.vrrDisplayIdle(*pacesetterId, false);
-                                 },
-                         .onExpired =
-                                 [this, pacesetterId] {
-                                     mSchedulerCallback.vrrDisplayIdle(*pacesetterId, true);
-                                 }}});
+                                  [this, pacesetterId] {
+                                      applyPolicy(&Policy::idleTimers, TimerState::Reset,
+                                                  *pacesetterId);
+                                      mSchedulerCallback.vrrDisplayIdle(*pacesetterId, false);
+                                  },
+                          .onExpired =
+                                  [this, pacesetterId] {
+                                      applyPolicy(&Policy::idleTimers, TimerState::Expired,
+                                                  *pacesetterId);
+                                      mSchedulerCallback.vrrDisplayIdle(*pacesetterId, true);
+                                  }}});
 
         pacesetter.selectorPtr->startIdleTimer();
     }
