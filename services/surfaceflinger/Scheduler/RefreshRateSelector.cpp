@@ -809,7 +809,19 @@ auto RefreshRateSelector::getRankedFrameRatesLocked(const std::vector<LayerRequi
             constexpr float kMaxScore = std::numeric_limits<float>::max();
             ranking.push_back(ScoredFrameRate{*idleBestMode, kMaxScore});
         } else {
+#ifdef ARR_USE_OPLUS_LTPO_RATES
+            // Never fall back to an unconditional ascending rank here: that would pick a
+            // divisor below kMinSupportedFrameRate (1/2/5 Hz). Prefer the highest allowed
+            // mode and record why the frame-rate floor could not be used.
+            ALOGW("Idle: no frame rate >= %s in anchor group %d; falling back to highest rate",
+                  to_string(kMinSupportedFrameRate).c_str(), idleAnchorGroup);
+            ranking = rankFrameRates(idleAnchorGroup, RefreshRateOrder::Descending);
+            if (ranking.empty()) {
+                ranking = rankFrameRates(idleAnchorGroup, RefreshRateOrder::Ascending);
+            }
+#else
             ranking = rankFrameRates(idleAnchorGroup, RefreshRateOrder::Ascending);
+#endif
         }
         SFTRACE_FORMAT_INSTANT("%s (Idle)", to_string(ranking.front().frameRateMode.fps).c_str());
         return {ranking, GlobalSignals{.idle = true}};
@@ -817,6 +829,14 @@ auto RefreshRateSelector::getRankedFrameRatesLocked(const std::vector<LayerRequi
 
     if (layers.empty() || noVoteLayers == layers.size()) {
         ALOGV("No layers with votes");
+#ifdef ARR_USE_OPLUS_LTPO_RATES
+        // No vote is not a sign of idle: keep the highest rate allowed by the current
+        // policy. Only the real signals.idle branch above may lower the render rate.
+        const auto ranking = rankFrameRates(anchorGroup, RefreshRateOrder::Descending);
+        SFTRACE_FORMAT_INSTANT("%s (No layers with votes)",
+                               to_string(ranking.front().frameRateMode.fps).c_str());
+        return {ranking, kNoSignals};
+#else
         auto noVoteBestMode = mPrimaryFrameRates.end();
         for (auto it = mPrimaryFrameRates.begin(); it != mPrimaryFrameRates.end(); ++it) {
             if (it->modePtr->getGroup() != anchorGroup) continue;
@@ -836,6 +856,7 @@ auto RefreshRateSelector::getRankedFrameRatesLocked(const std::vector<LayerRequi
         SFTRACE_FORMAT_INSTANT("%s (No layers with votes)",
                                to_string(ranking.front().frameRateMode.fps).c_str());
         return {ranking, kNoSignals};
+#endif
     }
 
     // If all layers are category NoPreference, use the current config.

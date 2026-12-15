@@ -49,8 +49,15 @@ public:
     static constexpr nsecs_t MARGIN_FOR_PERIOD_CALCULATION =
             std::chrono::nanoseconds(800us).count();
 
-    // The lowest Render Frame Rate that will ever be selected
+    // The lowest Render Frame Rate that will ever be selected. The 10 Hz floor
+    // is only enabled for this product (device.mk sets the
+    // arr_use_oplus_ltpo_rates Soong variable); other products keep upstream's
+    // 20 Hz floor.
+#ifdef ARR_USE_OPLUS_LTPO_RATES
     static constexpr Fps kMinSupportedFrameRate = 10_Hz;
+#else
+    static constexpr Fps kMinSupportedFrameRate = 20_Hz;
+#endif
 
     // Start range for FrameRateCategory Normal and High.
     static constexpr Fps kFrameRateCategoryRateHigh = 90_Hz;
