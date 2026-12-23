@@ -876,6 +876,9 @@ void SurfaceFlinger::bootFinished() {
         }
 
         mBootStage = BootStage::FINISHED;
+        // P0: put the boot-stage change on the same trace timeline as the
+        // selection and the panel floor changes.
+        SFTRACE_FORMAT_INSTANT("BootStage FINISHED");
 
         if (base::GetBoolProperty("sf.debug.show_refresh_rate_overlay"s, false)) {
             ftl::FakeGuard guard(mStateLock);
@@ -1470,6 +1473,13 @@ void SurfaceFlinger::setDesiredMode(display::DisplayModeRequest desiredMode) {
         case DesiredModeAction::InitiateRenderRateSwitch:
             mScheduler->setRenderRate(displayId, mode.fps, /*applyImmediately*/ false);
             mScheduler->updatePhaseConfiguration(displayId, mode.fps);
+
+            // Idle may have no further buffers. Deliver the new cadence to
+            // the LTPO bridge without restarting the scheduler's idle timer.
+            if (const auto selector = mDisplayModeController.selectorPtrFor(displayId);
+                selector && selector->useOplusLtpoPolicy() && mode.modePtr->getVrrConfig()) {
+                scheduleComposite(FrameHint::kNone);
+            }
 
             if (emitEvent) {
                 mScheduler->onDisplayModeChanged(displayId, mode,
@@ -2993,6 +3003,7 @@ bool SurfaceFlinger::updateLayerSnapshots(VsyncId vsyncId, nsecs_t frameTimeNs,
     if (CC_UNLIKELY(mBootStage == BootStage::BOOTLOADER && newDataLatched)) {
         ALOGI("Enter boot animation");
         mBootStage = BootStage::BOOTANIMATION;
+        SFTRACE_FORMAT_INSTANT("BootStage BOOTANIMATION");
     }
 
     mustComposite |= (getTransactionFlags() & ~eTransactionFlushNeeded) || newDataLatched;
@@ -4084,12 +4095,20 @@ std::pair<DisplayModes, DisplayModePtr> SurfaceFlinger::loadDisplayModes(
     const bool isExternalDisplay = getHwComposer().getDisplayConnectionType(displayId) ==
             ui::DisplayConnectionType::External;
 
+    // The 10 Hz render floor only applies to this product's internal display;
+    // external displays keep the upstream 20 Hz minimum. The mode query uses
+    // the same floor so a mode's VRR capabilities are reported consistently.
+    const Fps minSupportedFrameRate =
+#ifdef ARR_USE_OPLUS_LTPO_RATES
+            isExternalDisplay ? scheduler::RefreshRateSelector::kMinSupportedFrameRate : 10_Hz;
+#else
+            scheduler::RefreshRateSelector::kMinSupportedFrameRate;
+#endif
+
     int attempt = 0;
     constexpr int kMaxAttempts = 3;
     do {
-        hwcModes = getHwComposer().getModes(displayId,
-                                            scheduler::RefreshRateSelector::kMinSupportedFrameRate
-                                                    .getPeriodNsecs());
+        hwcModes = getHwComposer().getModes(displayId, minSupportedFrameRate.getPeriodNsecs());
         const auto activeModeHwcIdExp = getHwComposer().getActiveMode(displayId);
         activeModeHwcIdOpt = activeModeHwcIdExp.value_opt();
 
@@ -4277,6 +4296,13 @@ bool SurfaceFlinger::configureLocked() {
                     }
                 }
 
+                // Only the product's internal VRR panel uses the 10 Hz render floor.
+                bool enableOplusLtpoRates = false;
+#ifdef ARR_USE_OPLUS_LTPO_RATES
+                enableOplusLtpoRates = isVrrConfigured &&
+                        snapshot.connectionType() == ui::DisplayConnectionType::Internal;
+#endif
+
                 using Config = scheduler::RefreshRateSelector::Config;
                 const Config config =
                         {.enableFrameRateOverride =
@@ -4284,7 +4310,8 @@ bool SurfaceFlinger::configureLocked() {
                          .frameRateMultipleThreshold =
                                  base::GetIntProperty("debug.sf.frame_rate_multiple_threshold"s, 0),
                          .legacyIdleTimerTimeout = idleTimerTimeoutMs,
-                         .kernelIdleTimerController = kernelIdleTimerController};
+                         .kernelIdleTimerController = kernelIdleTimerController,
+                         .enableOplusLtpoRates = enableOplusLtpoRates};
 
                 mDisplayModeController.registerDisplay(*snapshotOpt, *activeModeIdOpt, config);
                 break;

@@ -127,19 +127,27 @@ std::optional<unsigned> findBestDividerForFrameRateGap(const FrameRateGap& gap,
 
 std::vector<unsigned> getModeDivisorsFromAnchorList(const DisplayMode& mode, FpsRange range,
                                                     std::vector<Fps> anchorList,
-                                                    size_t numFrameRates) {
+                                                    size_t numFrameRates,
+                                                    Fps minSupportedFrameRate) {
     std::vector<Fps> frameRates;
     std::set<unsigned> dividers;
 
     using fps_approx_ops::operator<;
 
+    // The lowest frame rate this selector may produce: the policy lower
+    // limit raised to the VRR candidate floor (10 Hz for the Oplus LTPO
+    // internal VRR selector, 0 otherwise so upstream keeps its 1/2/5 Hz
+    // anchors). A zero floor is clamped to 1 Hz for the anchor maths only.
+    const Fps minFps = std::max(range.min, minSupportedFrameRate, fps_approx_ops::operator<);
+    const Fps anchorMin = std::max(minFps, 1_Hz, fps_approx_ops::operator<);
+
     // Add min and max fps to the anchor list to always select the highest and lowest possible frame
     // rate.
     anchorList.push_back(std::min(range.max, mode.getPeakFps(), fps_approx_ops::operator<));
-    anchorList.push_back(std::max(range.min, 1_Hz, fps_approx_ops::operator<));
+    anchorList.push_back(anchorMin);
 
     for (const Fps fps : anchorList) {
-        if (fps < range.min || range.max < fps || mode.getPeakFps() < fps) {
+        if (fps < minFps || range.max < fps || mode.getPeakFps() < fps) {
             continue;
         }
 
@@ -187,9 +195,14 @@ std::vector<unsigned> getModeDivisorsFromAnchorList(const DisplayMode& mode, Fps
         const auto bestDividerOpt =
                 findBestDividerForFrameRateGap(largestGap, mode, start, range, dividers);
         if (bestDividerOpt.has_value()) {
-            dividers.insert(*bestDividerOpt);
             Fps newValue = Fps::fromValue((mode.getVsyncRate().getValue()) /
                                           static_cast<float>(*bestDividerOpt));
+            // Never let a gap-filled divisor fall below the frame-rate floor.
+            using fps_approx_ops::operator<;
+            if (newValue < minFps) {
+                continue;
+            }
+            dividers.insert(*bestDividerOpt);
 
             gapQueue.push({largestGap.lowerFps, newValue,
                            newValue.getIntValue() - largestGap.lowerFps.getIntValue()});
@@ -205,13 +218,15 @@ std::vector<unsigned> getModeDivisorsFromAnchorList(const DisplayMode& mode, Fps
 
 std::vector<unsigned> getModeDivisors(const DisplayMode& mode, FpsRange range,
                                       const std::vector<Fps>& anchorList, size_t numFrameRates,
-                                      bool enableFrameRateOverride) {
+                                      bool enableFrameRateOverride,
+                                      Fps minSupportedFrameRate, Fps vrrMinFrameRate) {
     if (!enableFrameRateOverride) {
         return {1};
     }
 
     if (mode.getVrrConfig().has_value()) {
-        return getModeDivisorsFromAnchorList(mode, range, anchorList, numFrameRates);
+        return getModeDivisorsFromAnchorList(mode, range, anchorList, numFrameRates,
+                                             vrrMinFrameRate);
     }
 
     const auto vsyncRate = mode.getVsyncRate();
@@ -225,8 +240,7 @@ std::vector<unsigned> getModeDivisors(const DisplayMode& mode, FpsRange range,
                                       std::min(range.max, peakFps, fps_approx_ops::operator<)) -
                              1));
     const unsigned end = vsyncRate /
-            std::max(range.min, RefreshRateSelector::kMinSupportedFrameRate,
-                     fps_approx_ops::operator<);
+            std::max(range.min, minSupportedFrameRate, fps_approx_ops::operator<);
     std::vector<unsigned> divisors;
     if (end < start) {
         return {};
@@ -258,7 +272,7 @@ std::string toString(const RefreshRateSelector::PolicyVariant& policy) {
 
 auto RefreshRateSelector::createFrameRateModes(
         const Policy& policy, std::function<bool(const DisplayMode&)>&& filterModes,
-        const FpsRange& renderRange, bool onlyDivisorsForSameGroup) const
+        const FpsRange& renderRange, bool onlyDivisorsForSameGroup, bool applyFloor) const
         -> std::vector<FrameRateMode> {
     struct Key {
         Fps fps;
@@ -297,13 +311,29 @@ auto RefreshRateSelector::createFrameRateModes(
             }
         }
 
+        // Upstream VRR candidates keep the 1/2/5 Hz anchors (the anchor list is
+        // used as-is, floor 0). Only the Oplus LTPO internal VRR selector
+        // raises the candidate floor to minSupportedFrameRate() (10 Hz), and
+        // only for display candidates: an app's own override may still be
+        // 1 Hz when the policy allows it (applyFloor == false).
+        // Non-VRR divisor enumeration requires a positive lower bound even
+        // when a mixed mode set also exposes the separate VRR UID candidates.
+        const Fps floorFps = kMinSupportedFrameRate;
+        const Fps vrrMinFrameRate = (applyFloor && useOplusLtpoPolicy()) ? minSupportedFrameRate()
+                                                                          : 0_Hz;
         const auto divisors = getModeDivisors(*mode, renderRange, kFpsAnchorList, kNumFrameRates,
-                                              enableFrameRateOverride);
+                                              enableFrameRateOverride, floorFps, vrrMinFrameRate);
         for (auto divisor : divisors) {
-            const auto fps = vsyncRate / divisor;
+            // A VRR panel can have multiple TE pulses per frame. Without
+            // overrides expose the physical peak, not the higher TE rate.
+            const auto fps = !enableFrameRateOverride && mode->getVrrConfig()
+                    ? peakFps
+                    : vsyncRate / divisor;
             using fps_approx_ops::operator<;
-            if (divisor > 1 &&
-                (!mode->getVrrConfig().has_value() && fps < kMinSupportedFrameRate)) {
+            if (mode->getVrrConfig() && fps < vrrMinFrameRate) {
+                continue;
+            }
+            if (divisor > 1 && !mode->getVrrConfig().has_value() && fps < floorFps) {
                 break;
             }
 
@@ -794,13 +824,41 @@ auto RefreshRateSelector::getRankedFrameRatesLocked(const std::vector<LayerRequi
     if (!signals.touch && signals.idle &&
         !(policy->primaryRangeIsSingleRate() && hasExplicitVoteLayers)) {
         ALOGV("Idle");
-        const auto ranking = rankFrameRates(activeMode.getGroup(), RefreshRateOrder::Ascending);
+        const auto idleAnchorGroup = activeMode.getGroup();
+        auto idleBestMode = mPrimaryFrameRates.end();
+        for (auto it = mPrimaryFrameRates.begin(); it != mPrimaryFrameRates.end(); ++it) {
+            if (it->modePtr->getGroup() != idleAnchorGroup) continue;
+            if (isStrictlyLess(it->fps, minSupportedFrameRate())) continue;
+            if (idleBestMode == mPrimaryFrameRates.end() ||
+                isStrictlyLess(it->fps, idleBestMode->fps)) {
+                idleBestMode = it;
+            }
+        }
+        FrameRateRanking ranking;
+        if (idleBestMode != mPrimaryFrameRates.end()) {
+            constexpr float kMaxScore = std::numeric_limits<float>::max();
+            ranking.push_back(ScoredFrameRate{*idleBestMode, kMaxScore});
+        } else if (useOplusLtpoPolicy()) {
+            // Never fall back to an unconditional ascending rank here: that would pick a
+            // divisor below minSupportedFrameRate() (1/2/5 Hz). Prefer the highest allowed
+            // mode and record why the frame-rate floor could not be used.
+            ALOGW("Idle: no frame rate >= %s in anchor group %d; falling back to highest rate",
+                  to_string(minSupportedFrameRate()).c_str(), idleAnchorGroup);
+            ranking = rankFrameRates(idleAnchorGroup, RefreshRateOrder::Descending);
+            if (ranking.empty()) {
+                ranking = rankFrameRates(idleAnchorGroup, RefreshRateOrder::Ascending);
+            }
+        } else {
+            ranking = rankFrameRates(idleAnchorGroup, RefreshRateOrder::Ascending);
+        }
         SFTRACE_FORMAT_INSTANT("%s (Idle)", to_string(ranking.front().frameRateMode.fps).c_str());
         return {ranking, GlobalSignals{.idle = true}};
     }
 
     if (layers.empty() || noVoteLayers == layers.size()) {
         ALOGV("No layers with votes");
+        // A missing vote is not an idle signal. Keep the full ranking for
+        // policy changes, followers and power-on transitions.
         const auto ranking = rankFrameRates(anchorGroup, RefreshRateOrder::Descending);
         SFTRACE_FORMAT_INSTANT("%s (No layers with votes)",
                                to_string(ranking.front().frameRateMode.fps).c_str());
@@ -1120,7 +1178,7 @@ auto RefreshRateSelector::getFrameRateOverrides(const std::vector<LayerRequireme
             }
         }
     } else {
-        for (const auto& frameRate : mAppRequestFrameRates) {
+        for (const auto& frameRate : mAppRequestFrameRatesForOverride) {
             const int divisor = getFrameRateDivisor(displayRefreshRate, frameRate.fps);
             if (divisor > 0) {
                 ALOGV("%s: adding %s as a potential frame rate", __func__,
@@ -1416,7 +1474,12 @@ void RefreshRateSelector::setActiveMode(DisplayModeId modeId, Fps renderFrameRat
     LOG_ALWAYS_FATAL_IF(!activeModeOpt);
 
     mActiveModeOpt.emplace(FrameRateMode{renderFrameRate, ftl::as_non_null(activeModeOpt->get())});
+    const bool wasVrr = mIsVrrDisplay;
     mIsVrrDisplay = activeModeOpt->get()->getVrrConfig().has_value();
+    if (mConfig.enableOplusLtpoRates && wasVrr != mIsVrrDisplay) {
+        // Both the display floor and the separate UID list depend on the active mode.
+        constructAvailableRefreshRates();
+    }
 }
 
 RefreshRateSelector::RefreshRateSelector(DisplayModes modes, DisplayModeId activeModeId,
@@ -1622,7 +1685,8 @@ void RefreshRateSelector::constructAvailableRefreshRates() {
                                             });
 
     const auto filterRefreshRates = [&](const FpsRanges& ranges, const char* rangeName,
-                                        bool allowAllGroups = false) REQUIRES(mLock) {
+                                        bool allowAllGroups = false,
+                                        bool applyFloor = true) REQUIRES(mLock) {
         const auto filterModes = [&](const DisplayMode& mode) {
             bool hdrOutputTypeMatches = FlagManager::getInstance().enable_user_preferred_hdr_mode()
                     ? mode.getHdrOutputType() == defaultMode->getHdrOutputType()
@@ -1637,7 +1701,7 @@ void RefreshRateSelector::constructAvailableRefreshRates() {
         };
 
         auto frameRateModes = createFrameRateModes(*policy, filterModes, ranges.render,
-                                                   allowAllGroups && !mIsVrrDisplay);
+                                                   allowAllGroups && !mIsVrrDisplay, applyFloor);
         if (frameRateModes.empty()) {
             ALOGW("No matching frame rate modes for %s range. policy: %s", rangeName,
                   policy->toString().c_str());
@@ -1645,7 +1709,7 @@ void RefreshRateSelector::constructAvailableRefreshRates() {
             // the min supported. See b/292047939.
             //  For not we just ignore the render ranges.
             frameRateModes = createFrameRateModes(*policy, filterModes, {},
-                                                  allowAllGroups && !mIsVrrDisplay);
+                                                  allowAllGroups && !mIsVrrDisplay, applyFloor);
         }
         LOG_ALWAYS_FATAL_IF(frameRateModes.empty(),
                             "No matching frame rate modes for %s range even after ignoring the "
@@ -1667,6 +1731,13 @@ void RefreshRateSelector::constructAvailableRefreshRates() {
 
     mPrimaryFrameRates = filterRefreshRates(policy->primaryRanges, "primary");
     mAppRequestFrameRates = filterRefreshRates(policy->appRequestRanges, "app request");
+    // The per-UID override candidates are not display render candidates: an
+    // app's own override may go below the display render floor (1 Hz) when
+    // the policy allows it. The display ranking stays built from the floored
+    // mPrimaryFrameRates / mAppRequestFrameRates.
+    mAppRequestFrameRatesForOverride = useOplusLtpoPolicy()
+            ? filterRefreshRates(policy->appRequestRanges, "app request override", false, false)
+            : mAppRequestFrameRates;
 
     const bool useMrrFullList =
             FlagManager::getInstance().mrr_full_frame_rate_list() && !mIsVrrDisplay;

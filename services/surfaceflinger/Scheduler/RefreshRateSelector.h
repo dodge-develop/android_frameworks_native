@@ -311,13 +311,18 @@ public:
         // The controller representing how the kernel idle timer will be configured
         // either on the HWC api or sysprop.
         ftl::Optional<KernelIdleTimerController> kernelIdleTimerController;
+
+        // Product-gated (arr_use_oplus_ltpo_rates), set only for the target
+        // internal VRR display to enable the 10 Hz render floor.
+        bool enableOplusLtpoRates = false;
     };
 
     RefreshRateSelector(DisplayModes, DisplayModeId activeModeId,
                         Config config = {.enableFrameRateOverride = false,
                                          .frameRateMultipleThreshold = 0,
                                          .legacyIdleTimerTimeout = 0ms,
-                                         .kernelIdleTimerController = {}});
+                                         .kernelIdleTimerController = {},
+                                         .enableOplusLtpoRates = false});
 
     RefreshRateSelector(const RefreshRateSelector&) = delete;
     RefreshRateSelector& operator=(const RefreshRateSelector&) = delete;
@@ -350,6 +355,17 @@ public:
     bool supportsAppFrameRateOverrideByContent() const { return mConfig.enableFrameRateOverride; }
 
     bool supportsFrameRateOverride() const { return mConfig.enableFrameRateOverride; }
+
+    // The Oplus LTPO rate policy only applies to the target internal VRR
+    // display (Config::enableOplusLtpoRates is set for it in SurfaceFlinger);
+    // every other selector keeps the upstream 20 Hz floor and no-vote behavior.
+    bool useOplusLtpoPolicy() const { return mConfig.enableOplusLtpoRates && mIsVrrDisplay; }
+
+    // The lowest render frame rate this selector may pick: 10 Hz for the
+    // target internal VRR display, upstream's 20 Hz otherwise.
+    Fps minSupportedFrameRate() const {
+        return useOplusLtpoPolicy() ? 10_Hz : kMinSupportedFrameRate;
+    }
 
     // Return the display refresh rate divisor to match the layer
     // frame rate, or 0 if the display refresh rate is not a multiple of the
@@ -517,9 +533,14 @@ private:
                                                              : mIdleTimerCallbacks->platform;
     }
 
+    // applyFloor: when true, the candidate list is limited to the display's
+    // render floor (10 Hz for the Oplus LTPO internal VRR selector). Display
+    // candidates and the per-UID app request candidates are generated
+    // separately: the SF display must stay >= 10 Hz while an app's own
+    // override may still use a lower rate (e.g. 1 Hz) when the policy allows.
     std::vector<FrameRateMode> createFrameRateModes(
             const Policy&, std::function<bool(const DisplayMode&)>&& filterModes, const FpsRange&,
-            bool onlyDivisorsForSameGroup = false) const REQUIRES(mLock);
+            bool onlyDivisorsForSameGroup = false, bool applyFloor = true) const REQUIRES(mLock);
 
     using PreferredFpsForMode = ftl::SmallMap<DisplayModeId, Fps, 8>;
     PreferredFpsForMode getPreferredFpsForMode(std::optional<int> anchorGroupOpt,
@@ -540,6 +561,10 @@ private:
     // Display modes that satisfy the Policy's ranges, filtered and sorted by refresh rate.
     std::vector<FrameRateMode> mPrimaryFrameRates GUARDED_BY(mLock);
     std::vector<FrameRateMode> mAppRequestFrameRates GUARDED_BY(mLock);
+    // Same range as mAppRequestFrameRates, without the display render floor:
+    // the per-UID app override may still pick a lower rate (1 Hz) when the
+    // policy allows it. Never used for the display ranking.
+    std::vector<FrameRateMode> mAppRequestFrameRatesForOverride GUARDED_BY(mLock);
     std::vector<FrameRateMode> mAllFrameRates GUARDED_BY(mLock);
 
     // Caches whether the display is VRR-compatible based on the active display mode.
