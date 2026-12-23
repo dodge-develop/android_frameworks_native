@@ -153,6 +153,14 @@ struct TestableRefreshRateSelector : RefreshRateSelector {
     const auto& getPrimaryFrameRates() const NO_THREAD_SAFETY_ANALYSIS {
         return mPrimaryFrameRates;
     }
+
+    const auto& getAppRequestFrameRates() const NO_THREAD_SAFETY_ANALYSIS {
+        return mAppRequestFrameRates;
+    }
+
+    const auto& getAppRequestFrameRatesForOverride() const NO_THREAD_SAFETY_ANALYSIS {
+        return mAppRequestFrameRatesForOverride;
+    }
 };
 
 struct RefreshRateSelectorTestParams {
@@ -612,6 +620,235 @@ TEST_P(RefreshRateSelectorTest, getBestFrameRateMode_noLayers) {
                           {kModeId90, {0_Hz, 90_Hz}, kAllowGroupSwitching}));
         EXPECT_EQ(kMode90_G1, selector.getBestFrameRateMode().modePtr);
     }
+}
+
+// Dodge VRR (internal VRR display, Config::enableOplusLtpoRates): no vote is
+// not idle. Without a vote the selector keeps the highest rate allowed by the
+// policy; only the real idle signal walks down to the lowest candidate that is
+// still at or above the product frame-rate floor (10 Hz).
+TEST_P(RefreshRateSelectorTest, getBestFrameRateMode_dodgeVrrNoVoteVsIdle) {
+    const Config config = {.enableOplusLtpoRates = true};
+    auto selector = createSelector(kVrrMode_120, kModeId120, config);
+    EXPECT_TRUE(selector.useOplusLtpoPolicy());
+
+    std::vector<LayerRequirement> noVoteLayers = {{.weight = 1.f}};
+    noVoteLayers[0].vote = LayerVoteType::NoVote;
+
+    // No vote / NoVote layers: keep the highest allowed rate (no idle drop).
+    const auto noVoteBest = selector.getBestFrameRateMode({});
+    EXPECT_EQ(120_Hz, noVoteBest.fps);
+    EXPECT_EQ(noVoteBest, selector.getBestFrameRateMode(noVoteLayers));
+
+    // The idle signal lowers the rate to the 10 Hz product floor.
+    const auto [idleRanking, idleSignals, _] =
+            selector.getRankedFrameRates(noVoteLayers, {.idle = true});
+    EXPECT_TRUE(idleSignals.idle);
+    const auto idleMode = idleRanking.front().frameRateMode;
+    if (GetParam().enableFrameRateOverride) {
+        // With frame rate override the VRR mode exposes its divisor rates;
+        // the idle floor is the 10 Hz product minimum.
+        EXPECT_EQ(10_Hz, idleMode.fps);
+    } else {
+        // Without divisor rates the only candidate is the mode itself.
+        EXPECT_EQ(120_Hz, idleMode.fps);
+    }
+
+    // Touch has a higher priority than idle and boosts back to the top rate.
+    EXPECT_EQ(120_Hz, selector.getBestFrameRateMode(noVoteLayers, {.touch = true}).fps);
+}
+
+// The same mode set without the Oplus LTPO policy (e.g. an external display or
+// another product) keeps the full no-vote ranking and the 20 Hz idle floor.
+TEST_P(RefreshRateSelectorTest, getBestFrameRateMode_noOplusLtpoKeepsUpstream) {
+    const Config config = {.enableOplusLtpoRates = false};
+    auto selector = createSelector(kVrrMode_120, kModeId120, config);
+    EXPECT_FALSE(selector.useOplusLtpoPolicy());
+    EXPECT_EQ(20_Hz, selector.minSupportedFrameRate());
+
+    if (GetParam().enableFrameRateOverride) {
+        std::vector<LayerRequirement> noVoteLayers = {{.weight = 1.f}};
+        noVoteLayers[0].vote = LayerVoteType::NoVote;
+
+        // No vote stays at peak; only actual idle selects the 20 Hz floor.
+        EXPECT_EQ(120_Hz, selector.getBestFrameRateMode({}).fps);
+        EXPECT_EQ(120_Hz, selector.getBestFrameRateMode(noVoteLayers).fps);
+        const auto [idleRanking, idleSignals, _] =
+                selector.getRankedFrameRates(noVoteLayers, {.idle = true});
+        EXPECT_TRUE(idleSignals.idle);
+        EXPECT_EQ(20_Hz, idleRanking.front().frameRateMode.fps);
+    }
+}
+
+// The Oplus LTPO policy is only in effect for a VRR display. A non-VRR mode
+// set keeps the upstream floor even if the config flag is set.
+TEST_P(RefreshRateSelectorTest, getBestFrameRateMode_oplusLtpoNeedsVrrDisplay) {
+    const Config config = {.enableOplusLtpoRates = true};
+    auto selector = createSelector(kModes_1_10_60_90_120, kModeId120, config);
+    EXPECT_FALSE(selector.useOplusLtpoPolicy());
+    EXPECT_EQ(20_Hz, selector.minSupportedFrameRate());
+}
+
+// The default policy has a zero render minimum. The separate VRR UID list
+// must not enumerate non-VRR divisors with that zero as its denominator,
+// either at construction or after a policy update. Runs with overrides on/off.
+TEST_P(RefreshRateSelectorTest, nonVrrZeroRenderMinimumKeepsUpstreamCandidates) {
+    const Config config = {.enableOplusLtpoRates = true};
+    auto selector = createSelector(kModes_60_120, kModeId120, config);
+    const auto checkCandidates = [&] {
+        EXPECT_FALSE(selector.useOplusLtpoPolicy());
+        const auto& rates = selector.getAppRequestFrameRates();
+        ASSERT_FALSE(rates.empty());
+        EXPECT_EQ(rates, selector.getAppRequestFrameRatesForOverride());
+        for (const auto& rate : rates) {
+            EXPECT_GE(rate.fps, 20_Hz);
+            EXPECT_LE(rate.fps, 120_Hz);
+        }
+    };
+    checkCandidates();
+
+    const FpsRange physical = {60_Hz, 120_Hz};
+    const FpsRange render = {0_Hz, 120_Hz};
+    EXPECT_EQ(SetPolicyResult::Changed,
+              selector.setDisplayManagerPolicy(
+                      {kModeId120, {physical, render}, {physical, render}}));
+    checkCandidates();
+    EXPECT_EQ(SetPolicyResult::Changed,
+              selector.setDisplayManagerPolicy(
+                      {kModeId60, {physical, render}, {physical, render}}));
+    checkCandidates();
+}
+
+// Even if the selector has VRR modes, its non-VRR modes retain their positive
+// divisor floor while only VRR UID candidates can use the low anchor rates.
+TEST_P(RefreshRateSelectorTest, mixedVrrZeroRenderMinimumKeepsNonVrrFloor) {
+    const Config config = {.enableOplusLtpoRates = true};
+    auto selector = createSelector(makeModes(kMode60, kVrrMode120TE240),
+                                   kModeId120, config);
+    const FpsRange physical = {60_Hz, 120_Hz};
+    const FpsRange render = {0_Hz, 120_Hz};
+    selector.setDisplayManagerPolicy(
+            {kModeId120, {physical, render}, {physical, render}});
+    ASSERT_FALSE(selector.getAppRequestFrameRatesForOverride().empty());
+    size_t nonVrrCandidates = 0;
+    for (const auto& rate : selector.getAppRequestFrameRatesForOverride()) {
+        if (!rate.modePtr->getVrrConfig().has_value()) {
+            ++nonVrrCandidates;
+            EXPECT_GE(rate.fps, 20_Hz);
+        }
+    }
+    ASSERT_GT(nonVrrCandidates, 0u);
+}
+
+// The Oplus LTPO internal VRR selector must not expose 1/2/5 Hz (or any
+// sub-10 Hz) render candidates. 1 Hz is only a panel ADFR SA floor, never an
+// SF render candidate.
+TEST_P(RefreshRateSelectorTest, oplusLtpoVrrCandidatesAtLeast10Hz) {
+    const bool enableFrameRateOverride = GetParam().enableFrameRateOverride;
+    if (!enableFrameRateOverride) {
+        return;
+    }
+    const Config config = {.enableOplusLtpoRates = true};
+    auto selector = createSelector(kVrrMode_120, kModeId120, config);
+    EXPECT_TRUE(selector.useOplusLtpoPolicy());
+
+    const FpsRange only120 = {120_Hz, 120_Hz};
+    const FpsRange range120 = {0_Hz, 120_Hz};
+    EXPECT_EQ(SetPolicyResult::Changed,
+              selector.setDisplayManagerPolicy(
+                      {kModeId120, {only120, range120}, {only120, range120}}));
+
+    const auto& primaryRates = selector.getPrimaryFrameRates();
+    ASSERT_FALSE(primaryRates.empty());
+    for (const auto& frameRateMode : primaryRates) {
+        EXPECT_GE(frameRateMode.fps, 10_Hz);
+    }
+    const auto& appRequestRates = selector.getAppRequestFrameRates();
+    ASSERT_FALSE(appRequestRates.empty());
+    for (const auto& frameRateMode : appRequestRates) {
+        EXPECT_GE(frameRateMode.fps, 10_Hz);
+    }
+}
+
+// The display render floor (10 Hz) and the per-UID app override are separate:
+// an app's explicit 1 Hz vote keeps the display render rate >= 10 Hz, while
+// the UID override may still select 1 Hz when the policy allows it.
+TEST_P(RefreshRateSelectorTest, oplusLtpoOverrideAllowsAppOneHzButDisplayKeepsFloor) {
+    const bool enableFrameRateOverride = GetParam().enableFrameRateOverride;
+    if (!enableFrameRateOverride) {
+        return;
+    }
+    const Config config = {.enableOplusLtpoRates = true};
+    auto selector = createSelector(kVrrMode_120, kModeId120, config);
+    EXPECT_TRUE(selector.useOplusLtpoPolicy());
+
+    const FpsRange only120 = {120_Hz, 120_Hz};
+    const FpsRange range120 = {0_Hz, 120_Hz};
+    EXPECT_EQ(SetPolicyResult::Changed,
+              selector.setDisplayManagerPolicy(
+                      {kModeId120, {only120, range120}, {only120, range120}}));
+
+    std::vector<LayerRequirement> layers = {{.weight = 1.f}};
+    layers[0].name = "Test layer";
+    layers[0].ownerUid = 1234;
+    layers[0].desiredRefreshRate = 1_Hz;
+    layers[0].vote = LayerVoteType::ExplicitExact;
+
+    // The display render mode for the explicit 1 Hz vote stays >= 10 Hz.
+    EXPECT_GE(selector.getBestFrameRateMode(layers).fps, 10_Hz);
+
+    // The UID override actually exists and gets the 1 Hz rate the policy
+    // allows.
+    auto frameRateOverrides = selector.getFrameRateOverrides(layers, 120_Hz, {});
+    ASSERT_EQ(1u, frameRateOverrides.count(1234));
+    EXPECT_EQ(1_Hz, frameRateOverrides.at(1234));
+
+    layers[0].vote = LayerVoteType::ExplicitGte;
+    EXPECT_GE(selector.getBestFrameRateMode(layers).fps, 10_Hz);
+    frameRateOverrides = selector.getFrameRateOverrides(layers, 120_Hz, {});
+    ASSERT_EQ(1u, frameRateOverrides.count(1234));
+    EXPECT_EQ(1_Hz, frameRateOverrides.at(1234));
+}
+
+// Upstream (non-Oplus) VRR behaviour keeps the 1/2/5 Hz anchors in the
+// candidate list (see renderFrameRatesForVrr), so a non-Oplus VRR selector
+// still has candidates below 10 Hz.
+TEST_P(RefreshRateSelectorTest, upstreamVrrKeepsLowAnchors) {
+    const bool enableFrameRateOverride = GetParam().enableFrameRateOverride;
+    if (!enableFrameRateOverride) {
+        return;
+    }
+    const Config config = {.enableOplusLtpoRates = false};
+    auto selector = createSelector(kVrrMode_120, kModeId120, config);
+    EXPECT_FALSE(selector.useOplusLtpoPolicy());
+
+    const FpsRange only120 = {120_Hz, 120_Hz};
+    const FpsRange range120 = {0_Hz, 120_Hz};
+    EXPECT_EQ(SetPolicyResult::Changed,
+              selector.setDisplayManagerPolicy(
+                      {kModeId120, {only120, range120}, {only120, range120}}));
+
+    const auto& primaryRates = selector.getPrimaryFrameRates();
+    ASSERT_FALSE(primaryRates.empty());
+    EXPECT_LT(primaryRates.front().fps, 10_Hz);
+}
+
+// A policy range is respected by both the no-vote and the idle path: the
+// fixed lower limit keeps idle inside the policy.
+TEST_P(RefreshRateSelectorTest, getBestFrameRateMode_dodgeVrrPolicyRange) {
+    const Config config = {.enableOplusLtpoRates = true};
+    auto selector = createSelector(kVrrMode_120, kModeId120, config);
+    constexpr FpsRange kRange = {60_Hz, 120_Hz};
+    EXPECT_EQ(SetPolicyResult::Changed,
+              selector.setDisplayManagerPolicy({kModeId120, kRange}));
+
+    // No-vote keeps the highest rate allowed by the policy.
+    EXPECT_EQ(120_Hz, selector.getBestFrameRateMode().fps);
+
+    // Idle stays inside the policy range (never below its 60 Hz lower limit).
+    const auto [idleRanking, idleSignals, _] = selector.getRankedFrameRates({}, {.idle = true});
+    EXPECT_TRUE(idleSignals.idle);
+    EXPECT_GE(idleRanking.front().frameRateMode.fps, 60_Hz);
+    EXPECT_LE(idleRanking.front().frameRateMode.fps, 120_Hz);
 }
 
 TEST_P(RefreshRateSelectorTest, getBestFrameRateMode_exactDontChangeRefreshRateWhenNotInPolicy) {
