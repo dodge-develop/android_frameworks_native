@@ -272,6 +272,11 @@ cc_library_shared {
 cc_library_headers {
     name: "libui_headers",
     export_include_dirs: ["include"],
+    // GraphicBuffer.h gates this on __ANDROID_VENDOR__. Export it to allocators too.
+    export_cflags: select(soong_config_variable("libui", "legacy_vendor_graphicbuffer"), {
+        true: ["-DLIBUI_LEGACY_VENDOR_GRAPHICBUFFER"],
+        default: [],
+    }),
     vendor_available: true,
     target: {
         vendor: {

@@ -23,7 +23,16 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#if defined(__ANDROID_VENDOR__) && defined(LIBUI_LEGACY_VENDOR_GRAPHICBUFFER)
+#define LIBUI_GRAPHICBUFFER_DEPENDENCY_MONITOR 0
+#else
+#define LIBUI_GRAPHICBUFFER_DEPENDENCY_MONITOR 1
+#endif
+
+#if LIBUI_GRAPHICBUFFER_DEPENDENCY_MONITOR
 #include "ui/DependencyMonitor.h"
+#endif
 
 #include <android/hardware_buffer.h>
 #include <ui/ANativeObjectBase.h>
@@ -231,7 +240,9 @@ public:
 
     void addDeathCallback(GraphicBufferDeathCallback deathCallback, void* context);
 
+#if LIBUI_GRAPHICBUFFER_DEPENDENCY_MONITOR
     DependencyMonitor& getDependencyMonitor() { return mDependencyMonitor; }
+#endif
 
 private:
     ~GraphicBuffer();
@@ -300,7 +311,9 @@ private:
     std::vector<std::pair<GraphicBufferDeathCallback, void* /*mDeathCallbackContext*/>>
             mDeathCallbacks;
 
+#if LIBUI_GRAPHICBUFFER_DEPENDENCY_MONITOR
     DependencyMonitor mDependencyMonitor;
+#endif
 };
 
 } // namespace android
